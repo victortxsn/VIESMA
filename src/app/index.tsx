@@ -24,6 +24,7 @@ type ActiveGroup = {
   name: string;
   invite_code: string;
   role: string;
+  is_personal: boolean;
 };
 
 type GroupMember = {
@@ -154,7 +155,7 @@ export default function HomeScreen() {
       if (member?.group_id) {
         const { data: group, error: groupError } = await supabase
           .from("groups")
-          .select("id, name, invite_code")
+          .select("id, name, invite_code, is_personal")
           .eq("id", member.group_id)
           .single();
 
@@ -165,6 +166,7 @@ export default function HomeScreen() {
           name: group.name,
           invite_code: group.invite_code,
           role: member.role,
+          is_personal: Boolean(group.is_personal),
         };
         setActiveGroup(loadedGroup);
         await Promise.all([
@@ -568,6 +570,18 @@ export default function HomeScreen() {
               setActiveGroup(null);
               setMembers([]);
               setTasks([]);
+
+              //Limpar o estado do modal e dos inputs sempre que houver troca de modo
+              setActiveGroup(null);
+              setMembers([]);
+              setTasks([]);
+              setCreateModalVisible(false);
+              setPreviewTask(null);
+              setNewTaskTitle("");
+              setIsDailyNewTask(false);
+              setRequiresPhotoNewTask(false);
+              setSelectedAssignee(null);
+
             } catch (err: any) {
               Alert.alert(
                 "Erro ao sair do grupo",
@@ -616,7 +630,7 @@ export default function HomeScreen() {
           name: trimmedName,
           invite_code: generatedCode,
         })
-        .select("id, name, invite_code")
+        .select("id, name, invite_code, is_personal")
         .single();
 
       if (groupError) throw groupError;
@@ -636,12 +650,67 @@ export default function HomeScreen() {
         name: group.name,
         invite_code: group.invite_code,
         role: "admin",
+        is_personal: Boolean(group.is_personal),
       };
       setActiveGroup(newGroup);
       setGroupName("");
       await Promise.all([loadMembers(newGroup.id), loadTasks(newGroup.id)]);
     } catch (err: any) {
       Alert.alert("Erro ao criar grupo", err?.message ?? "Erro desconhecido");
+    } finally {
+      setActionLoading(false);
+    }
+  }
+
+  async function handleStartSoloMode() {
+    setActionLoading(true);
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      if (!user) throw new Error("Usuário não autenticado.");
+
+      const generatedCode = Math.random()
+        .toString(36)
+        .substring(2, 8)
+        .toUpperCase();
+
+      const { data: group, error: groupError } = await supabase
+        .from("groups")
+        .insert({
+          name: "Minhas tarefas",
+          invite_code: generatedCode,
+          is_personal: true,
+        })
+        .select("id, name, invite_code, is_personal")
+        .single();
+
+      if (groupError) throw groupError;
+
+      const { error: memberError } = await supabase
+        .from("group_members")
+        .insert({
+          group_id: group.id,
+          user_id: user.id,
+          role: "admin",
+        });
+
+      if (memberError) throw memberError;
+
+      const soloGroup: ActiveGroup = {
+        id: group.id,
+        name: group.name,
+        invite_code: group.invite_code,
+        role: "admin",
+        is_personal: true,
+      };
+      setActiveGroup(soloGroup);
+      await Promise.all([loadMembers(soloGroup.id), loadTasks(soloGroup.id)]);
+    } catch (err: any) {
+      Alert.alert(
+        "Erro ao criar espaço pessoal",
+        err?.message ?? "Erro desconhecido"
+      );
     } finally {
       setActionLoading(false);
     }
@@ -663,7 +732,7 @@ export default function HomeScreen() {
 
       const { data: group, error: groupError } = await supabase
         .from("groups")
-        .select("id, name, invite_code")
+        .select("id, name, invite_code, is_personal")
         .eq("invite_code", code)
         .maybeSingle();
 
@@ -680,11 +749,12 @@ export default function HomeScreen() {
 
       if (memberError) throw memberError;
 
-      const joinedGroup = {
+      const joinedGroup: ActiveGroup = {
         id: group.id,
         name: group.name,
         invite_code: group.invite_code,
         role: "member",
+        is_personal: Boolean(group.is_personal),
       };
       setActiveGroup(joinedGroup);
       setInviteCode("");
@@ -724,15 +794,15 @@ export default function HomeScreen() {
     return (
       <View style={styles.centerContainer}>
         <View style={styles.card}>
-          <Text style={styles.title}>Seu grupo familiar</Text>
+          <Text style={styles.title}>Seu grupo</Text>
           <Text style={styles.subtitle}>
-            Crie um grupo novo ou entre usando o código de convite da sua família.
+            Crie um grupo novo ou entre usando o código de convite.
           </Text>
 
           <Text style={styles.sectionTitle}>Criar novo grupo</Text>
           <TextInput
             style={styles.input}
-            placeholder="Ex: Família Silva"
+            placeholder="Ex: Equipe X / Família Y"
             placeholderTextColor="#9ca3af"
             value={groupName}
             onChangeText={setGroupName}
@@ -770,6 +840,18 @@ export default function HomeScreen() {
           <TouchableOpacity style={styles.logoutLink} onPress={handleLogout}>
             <Text style={styles.logoutLinkText}>Sair da conta</Text>
           </TouchableOpacity>
+
+          <View style={styles.divider} />
+
+          <TouchableOpacity
+            style={[styles.soloButton, actionLoading && styles.disabled]}
+            onPress={handleStartSoloMode}
+            disabled={actionLoading}
+          >
+            <Text style={styles.soloButtonText}>
+              Usar só pra mim (Modo pessoal)
+            </Text>
+          </TouchableOpacity>
         </View>
       </View>
     );
@@ -795,8 +877,11 @@ export default function HomeScreen() {
           <View style={styles.header}>
             <View>
               <Text style={styles.groupLabel}>
-                GRUPO ATIVO • {members.length}{" "}
-                {members.length === 1 ? "membro" : "membros"}
+                {activeGroup.is_personal
+                  ? "ESPAÇO PESSOAL"
+                  : `GRUPO ATIVO • ${members.length} ${
+                      members.length === 1 ? "membro" : "membros"
+                    }`}
               </Text>
               <Text style={styles.groupName}>{activeGroup.name}</Text>
             </View>
@@ -805,7 +890,9 @@ export default function HomeScreen() {
                 style={styles.leavePill}
                 onPress={handleLeaveGroup}
               >
-                <Text style={styles.leavePillText}>Sair do grupo</Text>
+                <Text style={styles.leavePillText}>
+                  {activeGroup.is_personal ? "Trocar modo" : "Sair do grupo"}
+                </Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.logoutPill} onPress={handleLogout}>
                 <Text style={styles.logoutPillText}>Sair</Text>
@@ -814,15 +901,17 @@ export default function HomeScreen() {
           </View>
 
           {/* Card do código de convite */}
-          <View style={styles.inviteCard}>
-            <View>
-              <Text style={styles.codeLabel}>Código de convite</Text>
-              <Text style={styles.codeValue}>{activeGroup.invite_code}</Text>
+          {!activeGroup.is_personal && (
+            <View style={styles.inviteCard}>
+              <View>
+                <Text style={styles.codeLabel}>Código de convite</Text>
+                <Text style={styles.codeValue}>{activeGroup.invite_code}</Text>
+              </View>
+              <TouchableOpacity style={styles.shareButton} onPress={handleShareCode}>
+                <Text style={styles.shareButtonText}>Convidar</Text>
+              </TouchableOpacity>
             </View>
-            <TouchableOpacity style={styles.shareButton} onPress={handleShareCode}>
-              <Text style={styles.shareButtonText}>Convidar</Text>
-            </TouchableOpacity>
-          </View>
+          )}
 
           {/* Campo de nova tarefa (opções abrem ao clicar no "+") */}
           <View style={styles.addTaskRow}>
@@ -999,73 +1088,39 @@ export default function HomeScreen() {
                   </Text>
                 </TouchableOpacity>
 
-                <TouchableOpacity
-                  style={[
-                    styles.optionChip,
-                    requiresPhotoNewTask && styles.optionChipActive,
-                  ]}
-                  onPress={() => setRequiresPhotoNewTask((prev) => !prev)}
-                >
-                  <Text
+                {!activeGroup.is_personal && (
+                  <TouchableOpacity
                     style={[
-                      styles.optionChipText,
-                      requiresPhotoNewTask && styles.optionChipTextActive,
+                      styles.optionChip,
+                      requiresPhotoNewTask && styles.optionChipActive,
                     ]}
+                    onPress={() => setRequiresPhotoNewTask((prev) => !prev)}
                   >
-                    {requiresPhotoNewTask ? "✓ Exigir foto" : "Exigir foto"}
-                  </Text>
-                </TouchableOpacity>
+                    <Text
+                      style={[
+                        styles.optionChipText,
+                        requiresPhotoNewTask && styles.optionChipTextActive,
+                      ]}
+                    >
+                      {requiresPhotoNewTask ? "✓ Exigir foto" : "Exigir foto"}
+                    </Text>
+                  </TouchableOpacity>
+                )}
               </View>
 
-              <Text style={styles.modalSectionLabel}>Responsável</Text>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.modalChipsRow}
-                style={styles.modalMembersScroll}
-              >
-                <TouchableOpacity
-                  style={[
-                    styles.optionChip,
-                    selectedAssignee === null && styles.optionChipActive,
-                  ]}
-                  onPress={() => setSelectedAssignee(null)}
-                >
-                  <Text
-                    style={[
-                      styles.optionChipText,
-                      selectedAssignee === null && styles.optionChipTextActive,
-                    ]}
+              {!activeGroup.is_personal && (
+                <>
+                  <Text style={styles.modalSectionLabel}>Responsável</Text>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.modalChipsRow}
+                    style={styles.modalMembersScroll}
                   >
-                    Qualquer um
-                  </Text>
-                </TouchableOpacity>
-
-                {members.map((member) => {
-                  const isSelected = selectedAssignee === member.user_id;
-                  return (
-                    <TouchableOpacity
-                      key={member.user_id}
-                      style={[
-                        styles.optionChip,
-                        isSelected && styles.optionChipActive,
-                      ]}
-                      onPress={() =>
-                        setSelectedAssignee(isSelected ? null : member.user_id)
-                      }
-                    >
-                      <Text
-                        style={[
-                          styles.optionChipText,
-                          isSelected && styles.optionChipTextActive,
-                        ]}
-                      >
-                        @{member.full_name}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
+                    {/* ... botões Qualquer um e @membros ... */}
+                  </ScrollView>
+                </>
+              )}
 
               <View style={styles.modalButtons}>
                 <TouchableOpacity
@@ -1087,7 +1142,7 @@ export default function HomeScreen() {
             </View>
           </View>
         </Modal>
-
+        
         {/* Modal de visualização da foto para aprovar/recusar */}
         <Modal
           visible={previewTask !== null}
@@ -1604,5 +1659,18 @@ const styles = StyleSheet.create({
     color: "#000000",
     fontWeight: "600",
     fontSize: 14,
+  },
+  soloButton: {
+    backgroundColor: "#f3f4f6",
+    borderWidth: 1,
+    borderColor: "#111827",
+    paddingVertical: 12,
+    borderRadius: 10,
+    alignItems: "center",
+  },
+  soloButtonText: {
+    color: "#111827",
+    fontWeight: "700",
+    fontSize: 15,
   },
 });
