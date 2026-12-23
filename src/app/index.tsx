@@ -298,40 +298,21 @@ export default function HomeScreen() {
     }
   }
 
-  function promptUploadProof(task: Task) {
-    Alert.alert("Enviar comprovação", "Como deseja enviar a foto?", [
-      { text: "Cancelar", style: "cancel" },
-      { text: "Câmera", onPress: () => pickAndUploadProof(task, "camera") },
-      { text: "Galeria", onPress: () => pickAndUploadProof(task, "gallery") },
-    ]);
-  }
-
-  async function pickAndUploadProof(task: Task, source: "camera" | "gallery") {
+  async function handleTakeProofPhoto(task: Task) {
     try {
-      if (source === "camera") {
-        const perm = await ImagePicker.requestCameraPermissionsAsync();
-        if (!perm.granted) {
-          Alert.alert("Permissão necessária", "Libere o acesso à câmera.");
-          return;
-        }
-      } else {
-        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (!perm.granted) {
-          Alert.alert("Permissão necessária", "Libere o acesso à galeria.");
-          return;
-        }
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert(
+          "Permissão necessária",
+          "Libere o acesso à câmera nas configurações do celular para comprovar a tarefa."
+        );
+        return;
       }
 
-      const result =
-        source === "camera"
-          ? await ImagePicker.launchCameraAsync({
-              mediaTypes: ["images"],
-              quality: 0.4,
-            })
-          : await ImagePicker.launchImageLibraryAsync({
-              mediaTypes: ["images"],
-              quality: 0.4,
-            });
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ["images"],
+        quality: 0.4,
+      });
 
       if (result.canceled || !result.assets?.[0]?.uri) return;
 
@@ -485,7 +466,7 @@ export default function HomeScreen() {
         return;
       }
 
-      promptUploadProof(task);
+      handleTakeProofPhoto(task);
       return;
     }
 
@@ -514,13 +495,24 @@ export default function HomeScreen() {
   }
 
   async function handleDeleteTask(task: Task) {
+    const canDelete =
+      task.created_by === currentUserId || activeGroup?.role === "admin";
+
+    if (!canDelete) {
+      Alert.alert(
+        "Sem permissão",
+        "Somente quem criou esta tarefa ou um administrador do grupo pode excluí-la."
+      );
+      return;
+    }
+
     Alert.alert(
-      "Apagar tarefa",
-      `Tem certeza que deseja apagar "${task.title}"?`,
+      "Excluir tarefa",
+      `Tem certeza que deseja excluir "${task.title}"?`,
       [
         { text: "Cancelar", style: "cancel" },
         {
-          text: "Apagar",
+          text: "Excluir",
           style: "destructive",
           onPress: async () => {
             await deleteProofFromStorage(task.proof_photo_url);
@@ -530,7 +522,7 @@ export default function HomeScreen() {
               .eq("id", task.id);
 
             if (error) {
-              Alert.alert("Erro ao apagar tarefa", error.message);
+              Alert.alert("Erro ao excluir tarefa", error.message);
               return;
             }
 
@@ -980,6 +972,9 @@ export default function HomeScreen() {
               const assigneeName = getMemberName(item.assigned_to);
               const isUploading = uploadingTaskId === item.id;
               const isAwaiting = item.status === "awaiting_approval";
+              const canDelete = 
+                item.created_by === currentUserId || 
+                                    activeGroup.role === "admin";
 
               return (
                 <View style={styles.taskCard}>
@@ -1045,12 +1040,14 @@ export default function HomeScreen() {
                         <Text style={styles.reviewButtonText}>Ver foto</Text>
                       </TouchableOpacity>
                     )}
-                    <TouchableOpacity
-                      onPress={() => handleDeleteTask(item)}
-                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                    >
-                      <Text style={styles.deleteText}>Apagar</Text>
-                    </TouchableOpacity>
+                    {canDelete && (
+                      <TouchableOpacity
+                        onPress={() => handleDeleteTask(item)}
+                        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                      >
+                        <Text style={styles.deleteText}>Excluir</Text>
+                      </TouchableOpacity>
+                    )}
                   </View>
                 </View>
               );
@@ -1169,7 +1166,7 @@ export default function HomeScreen() {
                   <Text style={styles.storageNote}>
                     Ao aprovar ou recusar, a foto é apagada automaticamente para
                     não ocupar espaço.
-                  </Text>
+                  </Text>*/
                   <View style={styles.modalButtons}>
                     <TouchableOpacity
                       style={styles.rejectButton}
@@ -1478,7 +1475,7 @@ const styles = StyleSheet.create({
     color: "#ffffff",
   },
   cardRightActions: {
-    alignItems: "flex-end",
+    alignItems: "center",
     gap: 6,
   },
   reviewButton: {
