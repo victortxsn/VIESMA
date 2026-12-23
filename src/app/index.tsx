@@ -730,13 +730,14 @@ export default function HomeScreen() {
       } = await supabase.auth.getUser();
       if (!user) throw new Error("Usuário não autenticado.");
 
-      const { data: group, error: groupError } = await supabase
-        .from("groups")
-        .select("id, name, invite_code, is_personal")
-        .eq("invite_code", code)
-        .maybeSingle();
+      const { data: groupRows, error: groupError } = await supabase.rpc(
+        "find_group_by_invite_code",
+        { code }
+      );
 
       if (groupError) throw groupError;
+      const group = groupRows?.[0] ?? null;
+
       if (!group) throw new Error("Código de convite não encontrado.");
 
       const { error: memberError } = await supabase
