@@ -17,7 +17,12 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import {
+  registerForPushNotificationsAsync,
+  sendPushNotificationToUser,
+} from "../lib/notifications";
 import { supabase } from "../lib/supabase";
+
 
 type ActiveGroup = {
   id: string;
@@ -54,6 +59,10 @@ export default function HomeScreen() {
   const [actionLoading, setActionLoading] = useState(false);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [activeGroup, setActiveGroup] = useState<ActiveGroup | null>(null);
+  const [userGroups, setUserGroups] = useState<ActiveGroup[]>([]);
+  const [joinModalVisible, setJoinModalVisible] = useState(false); 
+  // opcional se quiser criar/entrar direto do menu
+
   const [members, setMembers] = useState<GroupMember[]>([]);
   const [groupName, setGroupName] = useState("");
   const [inviteCode, setInviteCode] = useState("");
@@ -72,6 +81,9 @@ export default function HomeScreen() {
 
   // Modal para ver a foto e aprovar/recusar
   const [previewTask, setPreviewTask] = useState<Task | null>(null);
+
+  // Menu lateral na direita
+  const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
     loadUserGroup();
@@ -134,7 +146,7 @@ export default function HomeScreen() {
     }
   }
 
-  async function loadUserGroup() {
+  async function loadUserGroup(preferredGroupId?: string) {
     setLoading(true);
     try {
       const {
@@ -142,47 +154,66 @@ export default function HomeScreen() {
       } = await supabase.auth.getUser();
       if (!user) return;
       setCurrentUserId(user.id);
+      registerForPushNotificationsAsync(user.id);
 
-      const { data: member, error: memberError } = await supabase
+      const { data: memberRows, error: memberError } = await supabase
         .from("group_members")
         .select("role, group_id")
-        .eq("user_id", user.id)
-        .limit(1)
-        .maybeSingle();
+        .eq("user_id", user.id);
 
       if (memberError) throw memberError;
 
-      if (member?.group_id) {
-        const { data: group, error: groupError } = await supabase
-          .from("groups")
-          .select("id, name, invite_code, is_personal")
-          .eq("id", member.group_id)
-          .single();
-
-        if (groupError) throw groupError;
-
-        const loadedGroup = {
-          id: group.id,
-          name: group.name,
-          invite_code: group.invite_code,
-          role: member.role,
-          is_personal: Boolean(group.is_personal),
-        };
-        setActiveGroup(loadedGroup);
-        await Promise.all([
-          loadMembers(loadedGroup.id),
-          loadTasks(loadedGroup.id),
-        ]);
-      } else {
+      if (!memberRows || memberRows.length === 0) {
+        setUserGroups([]);
         setActiveGroup(null);
         setMembers([]);
         setTasks([]);
+        return;
       }
+
+      const groupIds = memberRows.map((m) => m.group_id);
+      const { data: groupsData, error: groupsError } = await supabase
+        .from("groups")
+        .select("id, name, invite_code, is_personal")
+        .in("id", groupIds);
+
+      if (groupsError) throw groupsError;
+
+      const roleMap = new Map(memberRows.map((m) => [m.group_id, m.role]));
+      const loadedGroups: ActiveGroup[] = (groupsData ?? []).map((g) => ({
+        id: g.id,
+        name: g.name,
+        invite_code: g.invite_code,
+        role: roleMap.get(g.id) ?? "member",
+        is_personal: Boolean(g.is_personal),
+      }));
+
+      setUserGroups(loadedGroups);
+
+      const targetGroup =
+        loadedGroups.find((g) => g.id === (preferredGroupId ?? activeGroup?.id)) ??
+        loadedGroups[0];
+
+      setActiveGroup(targetGroup);
+      await Promise.all([
+        loadMembers(targetGroup.id),
+        loadTasks(targetGroup.id),
+      ]);
     } catch (err: any) {
-      Alert.alert("Erro ao carregar grupo", err?.message ?? "Erro desconhecido");
+      Alert.alert("Erro ao carregar grupos", err?.message ?? "Erro desconhecido");
     } finally {
       setLoading(false);
     }
+  }
+
+  async function handleSwitchGroup(group: ActiveGroup) {
+    setMenuOpen(false);
+    if (group.id === activeGroup?.id) return;
+
+    setActiveGroup(group);
+    setCreateModalVisible(false);
+    setPreviewTask(null);
+    await Promise.all([loadMembers(group.id), loadTasks(group.id)]);
   }
 
   async function loadMembers(groupId: string) {
@@ -286,6 +317,15 @@ export default function HomeScreen() {
         if (prev.some((t) => t.id === created.id)) return prev;
         return [created, ...prev];
       });
+
+      if (selectedAssignee && selectedAssignee !== user?.id) {
+        sendPushNotificationToUser(
+          selectedAssignee,
+          "Nova tarefa para você",
+          `Você recebeu a tarefa: "${title}"`
+        );
+      }
+
       setNewTaskTitle("");
       setIsDailyNewTask(false);
       setRequiresPhotoNewTask(false);
@@ -349,6 +389,14 @@ export default function HomeScreen() {
         .eq("id", task.id);
 
       if (updateError) throw updateError;
+
+      if (task.created_by && task.created_by !== currentUserId) {
+        sendPushNotificationToUser(
+          task.created_by,
+          "Foto aguardando aprovação",
+          `Enviaram a comprovação de "${task.title}"`
+        );
+      }
 
       setTasks((prev) =>
         prev.map((item) =>
@@ -538,7 +586,7 @@ export default function HomeScreen() {
 
     Alert.alert(
       "Sair do grupo",
-      `Tem certeza que deseja sair de "${activeGroup.name}"? Você vai precisar do código de convite para entrar de novo.`,
+      `Tem certeza que deseja sair de "${activeGroup.name}"?`,
       [
         { text: "Cancelar", style: "cancel" },
         {
@@ -559,9 +607,7 @@ export default function HomeScreen() {
 
               if (error) throw error;
 
-              setActiveGroup(null);
-              setMembers([]);
-              setTasks([]);
+              await loadUserGroup();
 
               //Limpar o estado do modal e dos inputs sempre que houver troca de modo
               setActiveGroup(null);
@@ -616,26 +662,18 @@ export default function HomeScreen() {
         .substring(2, 8)
         .toUpperCase();
 
-      const { data: group, error: groupError } = await supabase
-        .from("groups")
-        .insert({
-          name: trimmedName,
-          invite_code: generatedCode,
-        })
-        .select("id, name, invite_code, is_personal")
-        .single();
+      const { data: groupRows, error: groupError } = await supabase.rpc(
+        "create_group_with_admin",
+        {
+          p_group_name: trimmedName,
+          p_invite_code: generatedCode,
+          p_is_personal: false,
+        }
+      );
 
       if (groupError) throw groupError;
-
-      const { error: memberError } = await supabase
-        .from("group_members")
-        .insert({
-          group_id: group.id,
-          user_id: user.id,
-          role: "admin",
-        });
-
-      if (memberError) throw memberError;
+      const group = groupRows?.[0];
+      if (!group) throw new Error("Não foi possível criar o grupo.");
 
       const newGroup = {
         id: group.id,
@@ -646,6 +684,9 @@ export default function HomeScreen() {
       };
       setActiveGroup(newGroup);
       setGroupName("");
+      setUserGroups((prev) =>
+        prev.some((g) => g.id === newGroup.id) ? prev : [...prev, newGroup]
+      );
       await Promise.all([loadMembers(newGroup.id), loadTasks(newGroup.id)]);
     } catch (err: any) {
       Alert.alert("Erro ao criar grupo", err?.message ?? "Erro desconhecido");
@@ -655,6 +696,13 @@ export default function HomeScreen() {
   }
 
   async function handleStartSoloMode() {
+    // 1. Verifica se o usuário já possui um espaço pessoal carregado
+    const existingPersonal = userGroups.find((g) => g.is_personal);
+    if (existingPersonal) {
+      await handleSwitchGroup(existingPersonal);
+      return;
+    }
+
     setActionLoading(true);
     try {
       const {
@@ -667,27 +715,18 @@ export default function HomeScreen() {
         .substring(2, 8)
         .toUpperCase();
 
-      const { data: group, error: groupError } = await supabase
-        .from("groups")
-        .insert({
-          name: "Minhas tarefas",
-          invite_code: generatedCode,
-          is_personal: true,
-        })
-        .select("id, name, invite_code, is_personal")
-        .single();
+      const { data: groupRows, error: groupError } = await supabase.rpc(
+        "create_group_with_admin",
+        {
+          p_group_name: "Minhas tarefas",
+          p_invite_code: generatedCode,
+          p_is_personal: true,
+        }
+      );
 
       if (groupError) throw groupError;
-
-      const { error: memberError } = await supabase
-        .from("group_members")
-        .insert({
-          group_id: group.id,
-          user_id: user.id,
-          role: "admin",
-        });
-
-      if (memberError) throw memberError;
+      const group = groupRows?.[0];
+      if (!group) throw new Error("Não foi possível criar o espaço pessoal.");
 
       const soloGroup: ActiveGroup = {
         id: group.id,
@@ -696,6 +735,9 @@ export default function HomeScreen() {
         role: "admin",
         is_personal: true,
       };
+      setUserGroups((prev) =>
+        prev.some((g) => g.id === soloGroup.id) ? prev : [...prev, soloGroup]
+      );
       setActiveGroup(soloGroup);
       await Promise.all([loadMembers(soloGroup.id), loadTasks(soloGroup.id)]);
     } catch (err: any) {
@@ -751,6 +793,11 @@ export default function HomeScreen() {
       };
       setActiveGroup(joinedGroup);
       setInviteCode("");
+
+      setUserGroups((prev) =>
+        prev.some((g) => g.id === joinedGroup.id) ? prev : [...prev, joinedGroup]
+      );
+
       await Promise.all([
         loadMembers(joinedGroup.id),
         loadTasks(joinedGroup.id),
@@ -775,6 +822,32 @@ export default function HomeScreen() {
     ]);
   }
 
+  async function handleDeleteAccount() {
+    Alert.alert(
+      "Excluir conta",
+      "Tem certeza? Sua conta e seu acesso aos grupos serão removidos permanentemente. Essa ação não pode ser desfeita.",
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Excluir conta",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              const { error } = await supabase.rpc("delete_own_account");
+              if (error) throw error;
+              await supabase.auth.signOut();
+            } catch (err: any) {
+              Alert.alert(
+                "Erro ao excluir conta",
+                err?.message ?? "Erro desconhecido"
+              );
+            }
+          },
+        },
+      ]
+    );
+  }
+
   if (loading) {
     return (
       <View style={styles.centerContainer}>
@@ -785,68 +858,129 @@ export default function HomeScreen() {
 
   if (!activeGroup) {
     return (
-      <View style={styles.centerContainer}>
-        <View style={styles.card}>
-          <Text style={styles.title}>Seu grupo</Text>
-          <Text style={styles.subtitle}>
-            Crie um grupo novo ou entre usando o código de convite.
-          </Text>
-
-          <Text style={styles.sectionTitle}>Criar novo grupo</Text>
-          <TextInput
-            style={styles.input}
-            placeholder="Ex: Equipe X / Família Y"
-            placeholderTextColor="#9ca3af"
-            value={groupName}
-            onChangeText={setGroupName}
-          />
+      <SafeAreaView style={styles.safeArea}>
+        <View style={styles.noGroupHeader}>
           <TouchableOpacity
-            style={[styles.primaryButton, actionLoading && styles.disabled]}
-            onPress={handleCreateGroup}
-            disabled={actionLoading}
+            style={styles.menuButton}
+            onPress={() => setMenuOpen(true)}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
           >
-            <Text style={styles.buttonText}>
-              {actionLoading ? "Carregando..." : "Criar grupo"}
-            </Text>
-          </TouchableOpacity>
-
-          <View style={styles.divider} />
-
-          <Text style={styles.sectionTitle}>Entrar com código</Text>
-          <TextInput
-            style={styles.input}
-            placeholder="Ex: AB12CD"
-            placeholderTextColor="#9ca3af"
-            value={inviteCode}
-            onChangeText={setInviteCode}
-            autoCapitalize="characters"
-            maxLength={6}
-          />
-          <TouchableOpacity
-            style={[styles.primaryButton, actionLoading && styles.disabled]}
-            onPress={handleJoinGroup}
-            disabled={actionLoading}
-          >
-            <Text style={styles.buttonText}>Entrar no grupo</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity style={styles.logoutLink} onPress={handleLogout}>
-            <Text style={styles.logoutLinkText}>Sair da conta</Text>
-          </TouchableOpacity>
-
-          <View style={styles.divider} />
-
-          <TouchableOpacity
-            style={[styles.soloButton, actionLoading && styles.disabled]}
-            onPress={handleStartSoloMode}
-            disabled={actionLoading}
-          >
-            <Text style={styles.soloButtonText}>
-              Usar só pra mim (Modo pessoal)
-            </Text>
+            <Text style={styles.menuButtonText}>⋮</Text>
           </TouchableOpacity>
         </View>
-      </View>
+
+        <View style={styles.centerContainer}>
+          <View style={styles.card}>
+            <Text style={styles.title}>Seu grupo</Text>
+            <Text style={styles.subtitle}>
+              Crie um grupo novo ou entre usando o código de convite.
+            </Text>
+
+            <Text style={styles.sectionTitle}>Criar novo grupo</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="Ex: Equipe X / Família Y"
+              placeholderTextColor="#9ca3af"
+              value={groupName}
+              onChangeText={setGroupName}
+            />
+            <TouchableOpacity
+              style={[styles.primaryButton, actionLoading && styles.disabled]}
+              onPress={handleCreateGroup}
+              disabled={actionLoading}
+            >
+              <Text style={styles.buttonText}>
+                {actionLoading ? "Carregando..." : "Criar grupo"}
+              </Text>
+            </TouchableOpacity>
+
+            <View style={styles.divider} />
+
+            <Text style={styles.sectionTitle}>Entrar com código</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="Ex: AB12CD"
+              placeholderTextColor="#9ca3af"
+              value={inviteCode}
+              onChangeText={setInviteCode}
+              autoCapitalize="characters"
+              maxLength={6}
+            />
+            <TouchableOpacity
+              style={[styles.primaryButton, actionLoading && styles.disabled]}
+              onPress={handleJoinGroup}
+              disabled={actionLoading}
+            >
+              <Text style={styles.buttonText}>Entrar no grupo</Text>
+            </TouchableOpacity>
+
+            <View style={styles.divider} />
+
+            <TouchableOpacity
+              style={[styles.soloButton, actionLoading && styles.disabled]}
+              onPress={handleStartSoloMode}
+              disabled={actionLoading}
+            >
+              <Text style={styles.soloButtonText}>
+                Usar só pra mim (Modo pessoal)
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        {/* Menu lateral também funciona aqui */}
+        <Modal
+          visible={menuOpen}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setMenuOpen(false)}
+        >
+          <TouchableOpacity
+            style={styles.drawerBackdrop}
+            activeOpacity={1}
+            onPress={() => setMenuOpen(false)}
+          >
+            <TouchableOpacity
+              style={styles.drawerPanel}
+              activeOpacity={1}
+              onPress={() => {}}
+            >
+              <View style={styles.drawerHeader}>
+                <Text style={styles.drawerTitle}>Opções</Text>
+                <TouchableOpacity onPress={() => setMenuOpen(false)}>
+                  <Text style={styles.drawerClose}>✕</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.drawerDivider} />
+
+              <TouchableOpacity
+                style={styles.drawerItem}
+                onPress={() => {
+                  setMenuOpen(false);
+                  handleLogout();
+                }}
+              >
+                <Text style={styles.drawerItemText}>Sair da conta</Text>
+              </TouchableOpacity>
+
+              <View style={styles.drawerFooter}>
+                <TouchableOpacity
+                  style={styles.drawerDeleteItem}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    handleDeleteAccount();
+                  }}
+                >
+                  <Text style={styles.drawerDeleteText}>
+                    Excluir minha conta
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </TouchableOpacity>
+          </TouchableOpacity>
+        </Modal>
+      </SafeAreaView>
     );
   }
 
@@ -878,19 +1012,13 @@ export default function HomeScreen() {
               </Text>
               <Text style={styles.groupName}>{activeGroup.name}</Text>
             </View>
-            <View style={styles.headerActions}>
-              <TouchableOpacity
-                style={styles.leavePill}
-                onPress={handleLeaveGroup}
-              >
-                <Text style={styles.leavePillText}>
-                  {activeGroup.is_personal ? "Trocar modo" : "Sair do grupo"}
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.logoutPill} onPress={handleLogout}>
-                <Text style={styles.logoutPillText}>Sair</Text>
-              </TouchableOpacity>
-            </View>
+            <TouchableOpacity
+              style={styles.menuButton}
+              onPress={() => setMenuOpen(true)}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            >
+              <Text style={styles.menuButtonText}>☰</Text>
+            </TouchableOpacity>
           </View>
 
           {/* Card do código de convite */}
@@ -1115,7 +1243,47 @@ export default function HomeScreen() {
                     contentContainerStyle={styles.modalChipsRow}
                     style={styles.modalMembersScroll}
                   >
-                    {/* ... botões Qualquer um e @membros ... */}
+                    <TouchableOpacity
+                      style={[
+                        styles.optionChip,
+                        selectedAssignee === null && styles.optionChipActive,
+                      ]}
+                      onPress={() => setSelectedAssignee(null)}
+                    >
+                      <Text
+                        style={[
+                          styles.optionChipText,
+                          selectedAssignee === null && styles.optionChipTextActive,
+                        ]}
+                      >
+                        Qualquer um
+                      </Text>
+                    </TouchableOpacity>
+
+                    {members.map((member) => {
+                      const isSelected = selectedAssignee === member.user_id;
+                      return (
+                        <TouchableOpacity
+                          key={member.user_id}
+                          style={[
+                            styles.optionChip,
+                            isSelected && styles.optionChipActive,
+                          ]}
+                          onPress={() =>
+                            setSelectedAssignee(isSelected ? null : member.user_id)
+                          }
+                        >
+                          <Text
+                            style={[
+                              styles.optionChipText,
+                              isSelected && styles.optionChipTextActive,
+                            ]}
+                          >
+                            @{member.full_name}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
                   </ScrollView>
                 </>
               )}
@@ -1166,7 +1334,7 @@ export default function HomeScreen() {
                   <Text style={styles.storageNote}>
                     Ao aprovar ou recusar, a foto é apagada automaticamente para
                     não ocupar espaço.
-                  </Text>*/
+                  </Text>
                   <View style={styles.modalButtons}>
                     <TouchableOpacity
                       style={styles.rejectButton}
@@ -1200,6 +1368,109 @@ export default function HomeScreen() {
               </TouchableOpacity>
             </View>
           </View>
+        </Modal>
+        {/* Menu lateral na direita */}
+        <Modal
+          visible={menuOpen}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setMenuOpen(false)}
+        >
+          <TouchableOpacity
+            style={styles.drawerBackdrop}
+            activeOpacity={1}
+            onPress={() => setMenuOpen(false)}
+          >
+            <TouchableOpacity
+              style={styles.drawerPanel}
+              activeOpacity={1}
+              onPress={() => {}}
+            >
+              <View style={styles.drawerHeader}>
+                <Text style={styles.drawerTitle}>Opções</Text>
+                <TouchableOpacity onPress={() => setMenuOpen(false)}>
+                  <Text style={styles.drawerClose}>✕</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.drawerDivider} />
+
+              <Text style={styles.drawerSectionTitle}>Meus grupos</Text>
+              {userGroups.map((group) => {
+                const isActive = group.id === activeGroup.id;
+                return (
+                  <TouchableOpacity
+                    key={group.id}
+                    style={[
+                      styles.drawerGroupItem,
+                      isActive && styles.drawerGroupItemActive,
+                    ]}
+                    onPress={() => handleSwitchGroup(group)}
+                  >
+                    <Text
+                      style={[
+                        styles.drawerGroupText,
+                        isActive && styles.drawerGroupTextActive,
+                      ]}
+                    >
+                      {group.is_personal ? "Pessoal" : group.name}
+                    </Text>
+                  </TouchableOpacity>
+                  
+                );
+              })}
+
+              <TouchableOpacity
+                style={styles.drawerAddGroupButton}
+                onPress={() => {
+                  setMenuOpen(false);
+                  setActiveGroup(null);
+                }}
+              >
+                <Text style={styles.drawerAddGroupText}>
+                  + Criar ou entrar em outro grupo
+                </Text>
+              </TouchableOpacity>
+
+              <View style={styles.drawerDivider} />
+
+              {!activeGroup.is_personal && (
+                <TouchableOpacity
+                  style={styles.drawerItem}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    handleLeaveGroup();
+                  }}
+                >
+                  <Text style={styles.drawerItemText}>Sair do grupo</Text>
+                </TouchableOpacity>
+              )}
+
+              <TouchableOpacity
+                style={styles.drawerItem}
+                onPress={() => {
+                  setMenuOpen(false);
+                  handleLogout();
+                }}
+              >
+                <Text style={styles.drawerItemText}>Fazer logout</Text>
+              </TouchableOpacity>
+
+              <View style={styles.drawerFooter}>
+                <TouchableOpacity
+                  style={styles.drawerDeleteItem}
+                  onPress={() => {
+                    setMenuOpen(false);
+                    handleDeleteAccount();
+                  }}
+                >
+                  <Text style={styles.drawerDeleteText}>
+                    Excluir minha conta
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </TouchableOpacity>
+          </TouchableOpacity>
         </Modal>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -1249,7 +1520,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   groupLabel: {
-    fontSize: 11,
+    fontSize: 15,
     fontWeight: "700",
     color: "#6b7280",
     letterSpacing: 1,
@@ -1670,5 +1941,143 @@ const styles = StyleSheet.create({
     color: "#111827",
     fontWeight: "700",
     fontSize: 15,
+  },
+  deleteAccountLink: {
+    alignItems: "center",
+    marginTop: 12,
+  },
+  deleteAccountLinkText: {
+    color: "#dc2626",
+    fontWeight: "600",
+    fontSize: 13,
+  },
+  menuButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: "#ffffff",
+    borderWidth: 1,
+    borderColor: "#e5e7eb",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  menuButtonText: {
+    fontSize: 20,
+    fontWeight: "700",
+    color: "#000000",
+    lineHeight: 20,
+    paddingTop: 5,
+  },
+  drawerBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.4)",
+    flexDirection: "row",
+    justifyContent: "flex-end",
+  },
+  drawerPanel: {
+    width: "75%",
+    maxWidth: 300,
+    height: "100%",
+    backgroundColor: "#ffffff",
+    paddingTop: 60,
+    paddingHorizontal: 20,
+    paddingBottom: 32,
+  },
+  drawerHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  drawerTitle: {
+    fontSize: 22,
+    fontWeight: "bold",
+    color: "#000000",
+  },
+  drawerClose: {
+    fontSize: 20,
+    color: "#6b7280",
+    padding: 4,
+  },
+  drawerSubtitle: {
+    fontSize: 13,
+    color: "#6b7280",
+    marginTop: 4,
+  },
+  drawerDivider: {
+    height: 1,
+    backgroundColor: "#e5e7eb",
+    marginVertical: 20,
+  },
+  drawerItem: {
+    paddingVertical: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: "#f3f4f6",
+  },
+  drawerItemText: {
+    fontSize: 16,
+    fontWeight: "600",
+    color: "#111827",
+  },
+  drawerFooter: {
+    marginTop: "auto",
+    borderTopWidth: 1,
+    borderTopColor: "#e5e7eb",
+    paddingTop: 16,
+  },
+  drawerDeleteItem: {
+    paddingVertical: 10,
+    alignItems: "center",
+  },
+  drawerDeleteText: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#dc2626",
+  },
+  noGroupHeader: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    paddingHorizontal: 20,
+    paddingTop: 12,
+  },
+  drawerSectionTitle: {
+    fontSize: 11,
+    fontWeight: "700",
+    color: "#6b7280",
+    textTransform: "uppercase",
+    letterSpacing: 1,
+    marginBottom: 8,
+  },
+  drawerGroupItem: {
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    marginBottom: 6,
+    backgroundColor: "#f3f4f6",
+  },
+  drawerGroupItemActive: {
+    backgroundColor: "#000000",
+  },
+  drawerGroupText: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: "#111827",
+  },
+  drawerGroupTextActive: {
+    color: "#ffffff",
+  },
+  drawerAddGroupButton: {
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderStyle: "dashed",
+    borderColor: "#111827",
+    alignItems: "center",
+    marginTop: 4,
+  },
+  drawerAddGroupText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: "#111827",
   },
 });

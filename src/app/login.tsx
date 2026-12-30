@@ -63,6 +63,32 @@ export default function LoginScreen() {
     }
   }
 
+  async function handleForgotPassword() {
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      Alert.alert(
+        "Informe seu e-mail",
+        "Digite seu e-mail no campo acima para receber o link de redefinição de senha."
+      );
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(trimmedEmail);
+      if (error) throw error;
+
+      Alert.alert(
+        "E-mail enviado",
+        "Se esse e-mail estiver cadastrado, enviamos um link para você redefinir sua senha."
+      );
+    } catch (err: any) {
+      Alert.alert("Erro", err?.message ?? "Não foi possível enviar o e-mail.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   return (
     <View style={styles.container}>
       <View style={styles.card}>
@@ -71,7 +97,7 @@ export default function LoginScreen() {
         </Text>
         <Text style={styles.subtitle}>
           {mode === "login"
-            ? "Entre para gerenciar suas tarefas familiares"
+            ? "Entre para gerenciar suas tarefas"
             : "Crie sua conta para começar"}
         </Text>
 
@@ -104,6 +130,17 @@ export default function LoginScreen() {
           onChangeText={setPassword}
           secureTextEntry
         />
+
+        {mode === "login" && (
+          <TouchableOpacity
+            style={styles.forgotButton}
+            onPress={handleForgotPassword}
+            disabled={loading}
+            
+          >
+            <Text style={styles.forgotText}>Esqueci minha senha</Text>
+          </TouchableOpacity>
+        )}
 
         <TouchableOpacity
           style={[styles.primaryButton, loading && styles.buttonDisabled]}
@@ -176,6 +213,16 @@ const styles = StyleSheet.create({
     fontSize: 16,
     marginBottom: 12,
     color: "#111827",
+  },
+  forgotButton: {
+    alignSelf: "center",
+    marginBottom: 12,
+    marginTop: 0,
+  },
+  forgotText: {
+    color: "#6b7280",
+    fontSize: 13,
+    fontWeight: "600",
   },
   primaryButton: {
     backgroundColor: "#000000",
