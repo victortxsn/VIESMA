@@ -44,6 +44,7 @@ type Task = {
   title: string;
   completed: boolean;
   is_daily: boolean;
+  due_time: string | null;
   assigned_to: string | null;
   requires_photo: boolean;
   proof_photo_url: string | null;
@@ -66,6 +67,9 @@ export default function HomeScreen() {
   const [members, setMembers] = useState<GroupMember[]>([]);
   const [groupName, setGroupName] = useState("");
   const [inviteCode, setInviteCode] = useState("");
+
+  const [refreshing, setRefreshing] = useState(false);
+  const [dueTimeNewTask, setDueTimeNewTask] = useState("");
 
   const [tasks, setTasks] = useState<Task[]>([]);
   const [newTaskTitle, setNewTaskTitle] = useState("");
@@ -253,7 +257,7 @@ export default function HomeScreen() {
     const { data, error } = await supabase
       .from("tasks")
       .select(
-        "id, group_id, title, completed, is_daily, assigned_to, requires_photo, proof_photo_url, status, created_by, created_at"
+        "id, group_id, title, completed, is_daily, due_time, assigned_to, requires_photo, proof_photo_url, status, created_by, created_at"
       )
       .eq("group_id", groupId)
       .order("completed", { ascending: true })
@@ -267,6 +271,24 @@ export default function HomeScreen() {
 
     setTasks((data as Task[]) ?? []);
   }
+
+  async function handleRefresh() {
+    if (!activeGroup) return;
+    setRefreshing(true);
+    await Promise.all([loadMembers(activeGroup.id), loadTasks(activeGroup.id)]);
+    setRefreshing(false);
+  }
+
+  function handleDueTimeChange(text: string) {
+  // Mantém apenas números e limita a 4 dígitos (HHMM)
+  const digits = text.replace(/\D/g, "").slice(0, 4);
+
+  if (digits.length >= 3) {
+    setDueTimeNewTask(`${digits.slice(0, 2)}:${digits.slice(2)}`);
+  } else {
+    setDueTimeNewTask(digits);
+  }
+}
 
   function getMemberName(userId: string | null) {
     if (!userId) return null;
@@ -294,19 +316,22 @@ export default function HomeScreen() {
         data: { user },
       } = await supabase.auth.getUser();
 
+      const cleanedDueTime = dueTimeNewTask.trim() || null;
+
       const { data, error } = await supabase
         .from("tasks")
         .insert({
           group_id: activeGroup.id,
           title,
           is_daily: isDailyNewTask,
+          due_time: cleanedDueTime,
           requires_photo: requiresPhotoNewTask,
           assigned_to: selectedAssignee,
           status: "pending",
           created_by: user?.id ?? null,
         })
         .select(
-          "id, group_id, title, completed, is_daily, assigned_to, requires_photo, proof_photo_url, status, created_by, created_at"
+          "id, group_id, title, completed, is_daily, due_time, assigned_to, requires_photo, proof_photo_url, status, created_by, created_at"
         )
         .single();
 
@@ -330,6 +355,7 @@ export default function HomeScreen() {
       setIsDailyNewTask(false);
       setRequiresPhotoNewTask(false);
       setSelectedAssignee(null);
+      setDueTimeNewTask("");
       setCreateModalVisible(false);
     } catch (err: any) {
       Alert.alert("Erro ao criar tarefa", err?.message ?? "Erro desconhecido");
@@ -619,6 +645,7 @@ export default function HomeScreen() {
               setIsDailyNewTask(false);
               setRequiresPhotoNewTask(false);
               setSelectedAssignee(null);
+              setDueTimeNewTask("");
 
             } catch (err: any) {
               Alert.alert(
@@ -1088,6 +1115,8 @@ export default function HomeScreen() {
             keyExtractor={(item) => item.id}
             contentContainerStyle={styles.listContent}
             showsVerticalScrollIndicator={false}
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
             ListEmptyComponent={
               <View style={styles.emptyBox}>
                 <Text style={styles.emptyText}>Nenhuma tarefa por aqui.</Text>
@@ -1139,6 +1168,11 @@ export default function HomeScreen() {
                         {item.is_daily && (
                           <View style={styles.dailyBadge}>
                             <Text style={styles.dailyBadgeText}>Diária</Text>
+                          </View>
+                        )}
+                        {item.due_time && (
+                          <View style={styles.dailyBadge}>
+                            <Text style={styles.dailyBadgeText}>{item.due_time}</Text>
                           </View>
                         )}
                         {item.requires_photo && !item.completed && (
@@ -1233,6 +1267,17 @@ export default function HomeScreen() {
                   </TouchableOpacity>
                 )}
               </View>
+
+              <Text style={styles.modalSectionLabel}>Horário (opcional)</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="Digite o horário da tarefa"
+                placeholderTextColor="#9ca3af"
+                value={dueTimeNewTask}
+                onChangeText={handleDueTimeChange}
+                keyboardType="number-pad"
+                maxLength={5}
+              />
 
               {!activeGroup.is_personal && (
                 <>
